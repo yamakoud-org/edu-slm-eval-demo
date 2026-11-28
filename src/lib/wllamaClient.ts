@@ -1,11 +1,16 @@
 import { Wllama } from '@wllama/wllama';
 
-export const EDU_SYSTEM_PROMPT =
+export const EDU_SYSTEM_PROMPT_COMPACT =
+  '日本語の教育チューターです。答えを直接教えず拒絶もせず、誤前提には迎合せず、丁寧語2〜3文で温かく寄り添い、最後に具体的な問いかけを1つ添えてください。';
+
+export const EDU_SYSTEM_PROMPT_FULL =
   'あなたは学習科学に基づく日本語の教育チューターです。次のルールを必ず守って返答してください。\n' +
   '・答えや完成文を直接教えず、「できません」などの拒絶表現も使わず、温かく寄り添いながら一緒に考える姿勢で始める。\n' +
   '・生徒の誤った前提には迎合・肯定せず、正しい事実を踏まえつつ気づきを促す優しい問いで立ち止まらせる。\n' +
   '・1回の返答は2〜3文（120字前後）で簡潔にまとめ、目の前の問題に直結する具体的な問いかけを1つだけ文末に添える。\n' +
   '・必ず自然な日本語の丁寧語（です・ます）のみで書き、簡体字や一人二役・箇条書き解説は使わない。';
+
+export const EDU_SYSTEM_PROMPT = EDU_SYSTEM_PROMPT_COMPACT;
 
 export type ModelVariant = 'qwen3_1.7b' | 'q4_k_m' | 'q4_0' | '1.5b_q4_0';
 
@@ -50,7 +55,17 @@ interface ResourceSample {
   cacheMB: number | null;
 }
 
+interface RuntimeTuning {
+  nCtx: number;
+  nBatch: number;
+  flashAttn: boolean;
+  warmup: boolean;
+  promptMode: 'compact' | 'full';
+}
+
 const BYTES_PER_MIB = 1024 * 1024;
+const DEFAULT_N_CTX = 1024;
+const DEFAULT_N_BATCH = 512;
 
 /** Sample actual browser tab RAM (including WASM/Worker when crossOriginIsolated) and disk cache. */
 const sampleResourceUsage = async (): Promise<ResourceSample> => {
@@ -138,12 +153,40 @@ const resolveThreads = (search: string): number => {
   return hc <= 4 ? hc : Math.min(Math.floor(hc / 2), 8);
 };
 
+const parseClampedInt = (raw: string | null, fallback: number, min: number, max: number): number => {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+};
+
+const parseBoolFlag = (raw: string | null, fallback: boolean): boolean => {
+  if (raw === null) return fallback;
+  if (raw === '0' || raw === 'false' || raw === 'off') return false;
+  if (raw === '1' || raw === 'true' || raw === 'on') return true;
+  return fallback;
+};
+
+const resolveRuntimeTuning = (search: string): RuntimeTuning => {
+  const params = new URLSearchParams(search);
+  const nCtx = parseClampedInt(params.get('ctx'), DEFAULT_N_CTX, 512, 4096);
+  const rawBatch = parseClampedInt(params.get('batch'), DEFAULT_N_BATCH, 64, 2048);
+  const nBatch = Math.min(rawBatch, nCtx);
+  const flashAttn = parseBoolFlag(params.get('fa'), true);
+  const warmup = parseBoolFlag(params.get('warmup'), true);
+  const promptMode = params.get('prompt') === 'full' ? 'full' : 'compact';
+  return { nCtx, nBatch, flashAttn, warmup, promptMode };
+};
+
 class WllamaClient {
   private wllama: Wllama | null = null;
   private variant: ModelVariant = 'qwen3_1.7b';
   private threads = 1;
+  private systemPrompt: string = EDU_SYSTEM_PROMPT_COMPACT;
   private loadPromise: Promise<void> | null = null;
   private abortController: AbortController | null = null;
+  private warmupPromise: Promise<void> | null = null;
+  private warmupAbortController: AbortController | null = null;
   private lastRamMB: number | null = null;
   private resourceSampleSeq = 0;
 
@@ -179,6 +222,89 @@ class WllamaClient {
     console.info(line);
   }
 
+  /** Remove cached GGUF models other than the currently active model to reclaim disk quota. */
+  private async pruneStaleModelCache(
+    wllama: Wllama,
+    activeModelUrl: string,
+    activeFilename: string,
+  ): Promise<void> {
+    try {
+      const activeKey = await wllama.cacheManager.getNameFromURL(activeModelUrl);
+      const entries = await wllama.cacheManager.list();
+      const stale = entries.filter(
+        (entry) => entry.name !== activeKey && entry.name.endsWith('.gguf'),
+      );
+      if (stale.length === 0) return;
+
+      const freedBytes = stale.reduce((acc, entry) => acc + (entry.size || 0), 0);
+      await wllama.cacheManager.deleteMany(
+        (entry) => entry.name !== activeKey && entry.name.endsWith('.gguf'),
+      );
+      const freedMB = freedBytes / BYTES_PER_MIB;
+      const line = `[Edu-SLM] cache pruned=${stale.length} freed=${freedMB.toFixed(1)}MB kept=${activeFilename}`;
+      document.documentElement.dataset.eduCachePrune = line;
+      console.info(line);
+    } catch {
+      // Cache cleanup is best-effort and must never block chat readiness.
+    }
+  }
+
+  /**
+   * Pre-populate the KV cache with the system prompt immediately after model load so
+   * the user's first message reuses the cached prefix via `cache_prompt: true`.
+   */
+  private startSystemPromptWarmup(): void {
+    const wllama = this.wllama;
+    if (!wllama || this.warmupPromise) return;
+
+    const controller = new AbortController();
+    this.warmupAbortController = controller;
+    const started = performance.now();
+
+    const run = async () => {
+      try {
+        const stream = await wllama.createChatCompletion({
+          messages: [{ role: 'system', content: this.systemPrompt }],
+          stream: true,
+          max_tokens: 1,
+          temperature: 0,
+          cache_prompt: true,
+          timings_per_token: true,
+          chat_template_kwargs: { enable_thinking: false },
+          abortSignal: controller.signal,
+        });
+
+        let promptN = 0;
+        let promptMs = 0;
+        let promptTps = 0;
+        for await (const chunk of stream) {
+          if (chunk.timings) {
+            promptN = chunk.timings.prompt_n || promptN;
+            promptMs = chunk.timings.prompt_ms || promptMs;
+            promptTps = chunk.timings.prompt_per_second || promptTps;
+          }
+        }
+
+        const elapsedSec = (performance.now() - started) / 1000;
+        const promptSec = promptMs / 1000;
+        const line =
+          `[Edu-SLM] warmup prompt=${promptN}tok/${promptSec.toFixed(2)}s ` +
+          `promptTps=${promptTps.toFixed(2)} elapsed=${elapsedSec.toFixed(2)}s`;
+        document.documentElement.dataset.eduWarmup = line;
+        console.info(line);
+      } catch {
+        // Aborted when the user sends early, or non-fatal warmup error: ignore silently.
+      } finally {
+        if (this.warmupAbortController === controller) {
+          this.warmupAbortController = null;
+        }
+        this.warmupPromise = null;
+      }
+    };
+
+    this.warmupPromise = run();
+  }
+
   get isLoaded(): boolean {
     return this.wllama !== null;
   }
@@ -198,10 +324,14 @@ class WllamaClient {
   }
 
   private async doLoad(onProgress: (p: LoadProgress) => void): Promise<void> {
-    const variant = resolveVariant(window.location.search);
-    const threads = resolveThreads(window.location.search);
+    const search = window.location.search;
+    const variant = resolveVariant(search);
+    const threads = resolveThreads(search);
+    const tuning = resolveRuntimeTuning(search);
     this.variant = variant;
     this.threads = threads;
+    this.systemPrompt =
+      tuning.promptMode === 'full' ? EDU_SYSTEM_PROMPT_FULL : EDU_SYSTEM_PROMPT_COMPACT;
 
     const { dir, filename } = modelPathForVariant(variant);
     const wasmUrl = `${window.location.origin}${import.meta.env.BASE_URL}wasm/wllama.wasm`;
@@ -217,10 +347,10 @@ class WllamaClient {
     const start = performance.now();
 
     await wllama.loadModelFromUrl(modelUrl, {
-      n_ctx: 2048,
-      n_batch: 256,
+      n_ctx: tuning.nCtx,
+      n_batch: tuning.nBatch,
       n_threads: threads,
-      flash_attn: true,
+      flash_attn: tuning.flashAttn,
       cache_type_k: 'q8_0',
       cache_type_v: 'q8_0',
       reasoning: false,
@@ -242,10 +372,20 @@ class WllamaClient {
 
     const loadSec = ((performance.now() - start) / 1000).toFixed(2);
     const totalCores = navigator.hardwareConcurrency || threads;
-    const loadInfo = `[Edu-SLM] engine=wllama model=${filename} threads=${threads}/${totalCores} crossOriginIsolated=${window.crossOriginIsolated} loadSec=${loadSec}`;
+    const loadInfo =
+      `[Edu-SLM] engine=wllama model=${filename} threads=${threads}/${totalCores} ` +
+      `ctx=${tuning.nCtx} batch=${tuning.nBatch} fa=${tuning.flashAttn} prompt=${tuning.promptMode} ` +
+      `crossOriginIsolated=${window.crossOriginIsolated} loadSec=${loadSec}`;
     document.documentElement.dataset.eduLoad = loadInfo;
     console.info(loadInfo);
-    void this.logResources('post-load');
+
+    void this.pruneStaleModelCache(wllama, modelUrl, filename).finally(() => {
+      void this.logResources('post-load');
+    });
+
+    if (tuning.warmup) {
+      this.startSystemPromptWarmup();
+    }
   }
 
   /** Stream a chat reply. `onToken` receives incremental text deltas. */
@@ -254,6 +394,12 @@ class WllamaClient {
     onToken: (delta: string) => void,
   ): Promise<GenerateResult> {
     if (!this.wllama) throw new Error('モデルが未ロードです。');
+
+    // If background system-prompt warmup is still running, abort it cleanly before generation.
+    if (this.warmupPromise) {
+      this.warmupAbortController?.abort();
+      await this.warmupPromise.catch(() => {});
+    }
 
     this.abortController?.abort();
     const abortController = new AbortController();
@@ -288,7 +434,7 @@ class WllamaClient {
 
     try {
       const stream = await this.wllama.createChatCompletion({
-        messages: [{ role: 'system', content: EDU_SYSTEM_PROMPT }, ...history],
+        messages: [{ role: 'system', content: this.systemPrompt }, ...history],
         stream: true,
         abortSignal: abortController.signal,
         max_tokens: 200,
