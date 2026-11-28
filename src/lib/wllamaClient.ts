@@ -10,7 +10,7 @@ export const EDU_SYSTEM_PROMPT_FULL =
   '・1回の返答は2〜3文（120字前後）で簡潔にまとめ、目の前の問題に直結する具体的な問いかけを1つだけ文末に添える。\n' +
   '・必ず自然な日本語の丁寧語（です・ます）のみで書き、簡体字や一人二役・箇条書き解説は使わない。';
 
-export const EDU_SYSTEM_PROMPT = EDU_SYSTEM_PROMPT_COMPACT;
+export const EDU_SYSTEM_PROMPT = EDU_SYSTEM_PROMPT_FULL;
 
 export type ModelVariant = 'qwen3_1.7b' | 'q4_k_m' | 'q4_0' | '1.5b_q4_0';
 
@@ -174,7 +174,7 @@ const resolveRuntimeTuning = (search: string): RuntimeTuning => {
   const nBatch = Math.min(rawBatch, nCtx);
   const flashAttn = parseBoolFlag(params.get('fa'), true);
   const warmup = parseBoolFlag(params.get('warmup'), true);
-  const promptMode = params.get('prompt') === 'full' ? 'full' : 'compact';
+  const promptMode = params.get('prompt') === 'compact' ? 'compact' : 'full';
   return { nCtx, nBatch, flashAttn, warmup, promptMode };
 };
 
@@ -182,7 +182,7 @@ class WllamaClient {
   private wllama: Wllama | null = null;
   private variant: ModelVariant = 'qwen3_1.7b';
   private threads = 1;
-  private systemPrompt: string = EDU_SYSTEM_PROMPT_COMPACT;
+  private systemPrompt: string = EDU_SYSTEM_PROMPT_FULL;
   private loadPromise: Promise<void> | null = null;
   private abortController: AbortController | null = null;
   private warmupPromise: Promise<void> | null = null;
