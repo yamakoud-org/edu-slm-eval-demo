@@ -129,8 +129,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--prompt_mode",
         choices=("compact", "full"),
-        default="compact",
-        help="System prompt embedded into DPO training samples (default: compact)",
+        default="full",
+        help="System prompt embedded into DPO training samples (default: full)",
     )
     parser.add_argument("--output_dir", default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--merged_dir", default=DEFAULT_MERGED_DIR)
