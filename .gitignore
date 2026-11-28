@@ -11,4 +11,7 @@ __pycache__/
 *.safetensors
 *.onnx
 *.onnx_data
+*.tsbuildinfo
+data/eval_benchmark_*_results.json
+data/recipe_*_v*.json
 .DS_Store
