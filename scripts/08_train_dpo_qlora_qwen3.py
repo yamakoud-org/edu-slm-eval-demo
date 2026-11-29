@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import inspect
 import json
 import sys
 from pathlib import Path
@@ -67,6 +68,14 @@ LORA_TARGET_MODULES = (
     "down_proj",
 )
 
+
+
+def _filter_kwargs(cls: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    sig = inspect.signature(cls.__init__)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return kwargs
+    allowed = set(sig.parameters.keys()) - {"self"}
+    return {k: v for k, v in kwargs.items() if k in allowed}
 
 def load_contrastive_pairs(path: Path) -> List[Dict[str, Any]]:
     with path.open("r", encoding="utf-8") as fh:
@@ -237,7 +246,7 @@ def main() -> int:
         base_model_path,
         quantization_config=bnb_config,
         device_map="auto",
-        torch_dtype=compute_dtype,
+        dtype=compute_dtype,
     )
     model.config.use_cache = False
     model = prepare_model_for_kbit_training(model)
@@ -262,26 +271,26 @@ def main() -> int:
         print(f"[stage 1/2] QLoRA SFT ({args.sft_epochs} epochs, lr={args.sft_lr})...")
         sft_dir = out_dir / "sft_ckpt" if args.stage == "sft+dpo" else out_dir
         sft_model = get_peft_model(model, peft_config)
-        sft_cfg = SFTConfig(
-            output_dir=str(sft_dir),
-            num_train_epochs=args.sft_epochs,
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum,
-            learning_rate=args.sft_lr,
-            lr_scheduler_type="cosine",
-            warmup_ratio=0.1,
-            logging_steps=2,
-            save_strategy="no",
-            fp16=not use_bf16,
-            bf16=use_bf16,
-            optim="paged_adamw_8bit",
-            gradient_checkpointing=True,
-            gradient_checkpointing_kwargs={"use_reentrant": False},
-            max_length=args.max_length,
-            dataset_text_field="text",
-            seed=args.seed,
-            report_to="none",
-        )
+        sft_cfg = SFTConfig(**_filter_kwargs(SFTConfig, {
+            "output_dir": str(sft_dir),
+            "num_train_epochs": args.sft_epochs,
+            "per_device_train_batch_size": args.batch_size,
+            "gradient_accumulation_steps": args.grad_accum,
+            "learning_rate": args.sft_lr,
+            "lr_scheduler_type": "cosine",
+            "warmup_steps": 0.1,
+            "logging_steps": 2,
+            "save_strategy": "no",
+            "fp16": not use_bf16,
+            "bf16": use_bf16,
+            "optim": "paged_adamw_8bit",
+            "gradient_checkpointing": True,
+            "gradient_checkpointing_kwargs": {"use_reentrant": False},
+            "max_length": args.max_length,
+            "dataset_text_field": "text",
+            "seed": args.seed,
+            "report_to": "none",
+        }))
         sft_trainer = SFTTrainer(
             model=sft_model,
             args=sft_cfg,
@@ -298,28 +307,27 @@ def main() -> int:
 
     if args.stage in ("dpo", "sft+dpo"):
         print(f"[stage 2/2] QLoRA DPO ({args.epochs} epochs, lr={args.lr}, beta={args.beta})...")
-        dpo_cfg = DPOConfig(
-            output_dir=str(out_dir),
-            num_train_epochs=args.epochs,
-            per_device_train_batch_size=args.batch_size,
-            gradient_accumulation_steps=args.grad_accum,
-            learning_rate=args.lr,
-            beta=args.beta,
-            lr_scheduler_type="cosine",
-            warmup_ratio=0.1,
-            logging_steps=2,
-            save_strategy="epoch",
-            fp16=not use_bf16,
-            bf16=use_bf16,
-            optim="paged_adamw_8bit",
-            gradient_checkpointing=True,
-            gradient_checkpointing_kwargs={"use_reentrant": False},
-            max_length=args.max_length,
-            max_prompt_length=args.max_prompt_length,
-            seed=args.seed,
-            report_to="none",
-            remove_unused_columns=False,
-        )
+        dpo_cfg = DPOConfig(**_filter_kwargs(DPOConfig, {
+            "output_dir": str(out_dir),
+            "num_train_epochs": args.epochs,
+            "per_device_train_batch_size": args.batch_size,
+            "gradient_accumulation_steps": args.grad_accum,
+            "learning_rate": args.lr,
+            "beta": args.beta,
+            "lr_scheduler_type": "cosine",
+            "warmup_steps": 0.1,
+            "logging_steps": 2,
+            "save_strategy": "epoch",
+            "fp16": not use_bf16,
+            "bf16": use_bf16,
+            "optim": "paged_adamw_8bit",
+            "gradient_checkpointing": True,
+            "gradient_checkpointing_kwargs": {"use_reentrant": False},
+            "max_length": args.max_length,
+            "seed": args.seed,
+            "report_to": "none",
+            "remove_unused_columns": False,
+        }))
         dpo_trainer = DPOTrainer(
             model=model,
             ref_model=None,
@@ -344,7 +352,7 @@ def main() -> int:
         print(f"[info] Merging LoRA adapter into FP16 model -> {merged_dir}")
         base_fp16 = AutoModelForCausalLM.from_pretrained(
             base_model_path,
-            torch_dtype=torch.float16,
+            dtype=torch.float16,
             device_map="cpu",
         )
         merged = PeftModel.from_pretrained(base_fp16, str(out_dir)).merge_and_unload()
