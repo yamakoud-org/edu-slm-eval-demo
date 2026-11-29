@@ -223,17 +223,21 @@ def main() -> int:
 
     sft_records, dpo_records = build_records(rows, system_prompt, tokenizer=tokenizer)
 
+    use_bf16 = bool(torch.cuda.is_bf16_supported())
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    print(f"[info] GPU={torch.cuda.get_device_name(0)} dtype={'bf16' if use_bf16 else 'fp16'}")
+
     bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.float16,  # RTX 2060 SUPER (Turing) requires fp16
+        bnb_4bit_compute_dtype=compute_dtype,
     )
     model = AutoModelForCausalLM.from_pretrained(
         base_model_path,
         quantization_config=bnb_config,
         device_map="auto",
-        torch_dtype=torch.float16,
+        torch_dtype=compute_dtype,
     )
     model.config.use_cache = False
     model = prepare_model_for_kbit_training(model)
@@ -268,8 +272,8 @@ def main() -> int:
             warmup_ratio=0.1,
             logging_steps=2,
             save_strategy="no",
-            fp16=True,
-            bf16=False,
+            fp16=not use_bf16,
+            bf16=use_bf16,
             optim="paged_adamw_8bit",
             gradient_checkpointing=True,
             gradient_checkpointing_kwargs={"use_reentrant": False},
@@ -305,8 +309,8 @@ def main() -> int:
             warmup_ratio=0.1,
             logging_steps=2,
             save_strategy="epoch",
-            fp16=True,
-            bf16=False,
+            fp16=not use_bf16,
+            bf16=use_bf16,
             optim="paged_adamw_8bit",
             gradient_checkpointing=True,
             gradient_checkpointing_kwargs={"use_reentrant": False},
