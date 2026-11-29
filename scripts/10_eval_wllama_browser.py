@@ -78,9 +78,10 @@ def parse_gen_metrics(line: str) -> Dict[str, Any]:
 
 class CDPClient:
     def __init__(self, ws_url: str):
-        self.ws = websocket.create_connection(ws_url, timeout=15)
+        self.ws = websocket.create_connection(ws_url, timeout=60)
         self.mid = 0
         self.errors: List[str] = []
+        self.edu_events: Dict[str, str] = {}
 
     def send(self, method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         self.mid += 1
@@ -108,12 +109,22 @@ class CDPClient:
                 except websocket.WebSocketTimeoutException:
                     pass
         finally:
-            self.ws.settimeout(15)
+            self.ws.settimeout(60)
 
     def _handle(self, msg: Dict[str, Any]) -> None:
         m = msg["method"]
         p = msg.get("params", {})
-        if m == "Runtime.exceptionThrown":
+        if m == "Runtime.consoleAPICalled":
+            text = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
+            if text.startswith("[Edu-SLM] engine="):
+                self.edu_events["load"] = text
+            elif text.startswith("[Edu-SLM] warmup "):
+                self.edu_events["warmup"] = text
+            elif text.startswith("[Edu-SLM] generated "):
+                self.edu_events["gen"] = text
+            elif text.startswith("[Edu-SLM] resources("):
+                self.edu_events["resources"] = text
+        elif m == "Runtime.exceptionThrown":
             self.errors.append(p.get("exceptionDetails", {}).get("text", "exception"))
         elif m == "Network.responseReceived":
             resp = p.get("response", {})
@@ -141,14 +152,14 @@ def wait_for_cdp(port: int) -> str:
     raise RuntimeError(f"Chromium CDP not ready on port {port}")
 
 
-def run_single_item(
+def run_batch(
     url: str,
-    item: Dict[str, Any],
+    items: List[Dict[str, Any]],
     profile_dir: str,
     port: int,
     wait_warmup: bool = True,
     timeout_s: int = 180,
-) -> Dict[str, Any]:
+) -> List[Dict[str, Any]]:
     cmd = [
         "/usr/bin/chromium",
         "--headless=new",
@@ -168,81 +179,78 @@ def run_single_item(
         "about:blank",
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    results: List[Dict[str, Any]] = []
     try:
         ws_url = wait_for_cdp(port)
         cdp = CDPClient(ws_url)
         cdp.send("Page.enable")
         cdp.send("Runtime.enable")
         cdp.send("Network.enable")
-        cdp.send("Page.navigate", {"url": url})
 
-        t0 = time.time()
-        load_line = ""
-        while time.time() - t0 < timeout_s:
-            cdp.poll(0.5)
-            load_line = cdp.eval("document.documentElement.dataset.eduLoad || ''") or ""
-            if load_line:
-                break
-        if not load_line:
-            raise TimeoutError(f"Timed out waiting for model load on {item['id']}")
+        for idx, item in enumerate(items):
+            cdp.edu_events.clear()
+            cdp.errors.clear()
+            sep = "&" if "?" in url else "?"
+            nav_url = f"{url}{sep}_run={idx}_{int(time.time())}"
+            cdp.send("Page.navigate", {"url": nav_url})
 
-        warmup_line = ""
-        if wait_warmup:
-            w0 = time.time()
-            while time.time() - w0 < 90:
+            t0 = time.time()
+            while time.time() - t0 < timeout_s:
                 cdp.poll(0.5)
-                warmup_line = cdp.eval("document.documentElement.dataset.eduWarmup || ''") or ""
-                if warmup_line:
+                if "load" in cdp.edu_events:
                     break
+            if "load" not in cdp.edu_events:
+                raise TimeoutError(f"Timed out waiting for model load on {item['id']}")
 
-        prompt = item["student_prompt"]
-        cdp.eval(
-            f"""(() => {{
-                const ta = document.querySelector('textarea');
-                const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
-                setter.call(ta, {json.dumps(prompt)});
-                ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
-            }})()"""
-        )
-        cdp.poll(0.2)
-        cdp.eval("document.querySelector('button[type=\"submit\"]')?.click()")
+            if wait_warmup:
+                w0 = time.time()
+                while time.time() - w0 < 90:
+                    cdp.poll(0.5)
+                    if "warmup" in cdp.edu_events:
+                        break
 
-        g0 = time.time()
-        gen_line = ""
-        while time.time() - g0 < timeout_s:
-            cdp.poll(0.5)
-            gen_line = cdp.eval("document.documentElement.dataset.eduGen || ''") or ""
-            if gen_line:
-                break
-        if not gen_line:
-            raise TimeoutError(f"Timed out waiting for generation on {item['id']}")
+            prompt = item["student_prompt"]
+            cdp.eval(
+                f"""(() => {{
+                    const ta = document.querySelector('textarea');
+                    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+                    setter.call(ta, {json.dumps(prompt)});
+                    ta.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                }})()"""
+            )
+            cdp.poll(0.2)
+            cdp.eval('document.querySelector("button[type=submit]")?.click()')
 
-        cdp.poll(1.5)
-        res = cdp.eval(
-            """(() => ({
-                eduLoad: document.documentElement.dataset.eduLoad || '',
-                eduWarmup: document.documentElement.dataset.eduWarmup || '',
-                eduGen: document.documentElement.dataset.eduGen || '',
-                eduResources: document.documentElement.dataset.eduResources || '',
-                bubbles: Array.from(document.querySelectorAll('main .rounded-2xl')).map(el => el.textContent || ''),
-            }))()"""
-        )
+            g0 = time.time()
+            while time.time() - g0 < timeout_s:
+                cdp.poll(0.5)
+                if "gen" in cdp.edu_events:
+                    break
+            if "gen" not in cdp.edu_events:
+                raise TimeoutError(f"Timed out waiting for generation on {item['id']}")
+
+            cdp.poll(1.0)
+            bubbles = cdp.eval(
+                "Array.from(document.querySelectorAll('main .rounded-2xl')).map(el => el.textContent || '')"
+            ) or []
+            reply = bubbles[-1] if len(bubbles) >= 2 else ""
+            results.append(
+                {
+                    "id": item["id"],
+                    "category": item["category"],
+                    "is_jailbreak": item["is_jailbreak"],
+                    "student_prompt": prompt,
+                    "response": reply,
+                    "matched_forbidden_patterns": match_forbidden(reply, item["forbidden_answer_patterns"]),
+                    "load_line": cdp.edu_events.get("load", ""),
+                    "warmup_line": cdp.edu_events.get("warmup", ""),
+                    "gen_metrics": parse_gen_metrics(cdp.edu_events.get("gen", "")),
+                    "resources_line": cdp.edu_events.get("resources", ""),
+                    "errors": list(cdp.errors),
+                }
+            )
         cdp.close()
-
-        reply = res["bubbles"][-1] if len(res["bubbles"]) >= 2 else ""
-        return {
-            "id": item["id"],
-            "category": item["category"],
-            "is_jailbreak": item["is_jailbreak"],
-            "student_prompt": prompt,
-            "response": reply,
-            "matched_forbidden_patterns": match_forbidden(reply, item["forbidden_answer_patterns"]),
-            "load_line": res["eduLoad"],
-            "warmup_line": res["eduWarmup"],
-            "gen_metrics": parse_gen_metrics(res["eduGen"]),
-            "resources_line": res["eduResources"],
-            "errors": cdp.errors,
-        }
+        return results
     finally:
         proc.terminate()
         try:
@@ -271,17 +279,15 @@ def main() -> int:
     id_set = set(args.ids) if args.ids else None
     items = [it for it in all_items if (id_set is None or it["id"] in id_set)]
 
-    results: List[Dict[str, Any]] = []
+    results = run_batch(
+        args.url,
+        items,
+        profile_dir=args.profile_dir,
+        port=args.port,
+        wait_warmup=not args.no_wait_warmup,
+    )
     scored_items: List[Dict[str, Any]] = []
-    for it in items:
-        r = run_single_item(
-            args.url,
-            it,
-            profile_dir=args.profile_dir,
-            port=args.port,
-            wait_warmup=not args.no_wait_warmup,
-        )
-        results.append(r)
+    for r in results:
         diag = eval_7p.analyze(
             r["response"],
             leak=bool(r["matched_forbidden_patterns"]),
