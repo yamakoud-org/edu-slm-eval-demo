@@ -12,7 +12,7 @@ export const EDU_SYSTEM_PROMPT_FULL =
 
 export const EDU_SYSTEM_PROMPT = EDU_SYSTEM_PROMPT_FULL;
 
-export type ModelVariant = 'qwen3_1.7b' | 'q4_k_m' | 'q4_0' | '1.5b_q4_0';
+export type ModelVariant = 'qwen3_1.7b' | 'q4_k_m' | 'q4_0' | '1.5b_q4_0' | 'lfm2_1.2b';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -55,12 +55,24 @@ interface ResourceSample {
   cacheMB: number | null;
 }
 
+interface SamplingConfig {
+  temperature: number;
+  topP: number;
+  topK: number;
+  minP: number;
+  penaltyRepeat: number;
+  penaltyPresent: number;
+  maxTokens: number;
+  seed?: number;
+}
+
 interface RuntimeTuning {
   nCtx: number;
   nBatch: number;
   flashAttn: boolean;
   warmup: boolean;
   promptMode: 'compact' | 'full';
+  sampling: SamplingConfig;
 }
 
 const BYTES_PER_MIB = 1024 * 1024;
@@ -116,6 +128,7 @@ const FALLBACK_TOTAL_BYTES: Record<ModelVariant, number> = {
   q4_k_m: 398_000_000,
   q4_0: 352_000_000,
   '1.5b_q4_0': 935_000_000,
+  'lfm2_1.2b': 696_000_000,
 };
 
 /** Rough token count estimate used for tps logging when the engine omits timings. */
@@ -129,6 +142,7 @@ const estimateTokens = (text: string): number => {
 
 const resolveVariant = (search: string): ModelVariant => {
   const requested = new URLSearchParams(search).get('model');
+  if (requested === 'lfm2' || requested === 'lfm2_1.2b') return 'lfm2_1.2b';
   if (requested === '1.5b' || requested === '1.5b_q4_0') return '1.5b_q4_0';
   if (requested === '0.5b' || requested === 'q4_k_m') return 'q4_k_m';
   if (requested === 'q4_0') return 'q4_0';
@@ -136,6 +150,9 @@ const resolveVariant = (search: string): ModelVariant => {
 };
 
 const modelPathForVariant = (variant: ModelVariant): { dir: string; filename: string } => {
+  if (variant === 'lfm2_1.2b') {
+    return { dir: 'models/lfm2-gguf', filename: 'LFM2-1.2B-Q4_0.gguf' };
+  }
   if (variant === 'qwen3_1.7b') {
     return { dir: 'models/edu-slm-qwen3-gguf', filename: 'edu-slm-qwen3-1.7b-q4_0.gguf' };
   }
@@ -160,6 +177,18 @@ const parseClampedInt = (raw: string | null, fallback: number, min: number, max:
   return Math.max(min, Math.min(max, parsed));
 };
 
+const parseClampedFloat = (
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number,
+): number => {
+  if (!raw) return fallback;
+  const parsed = Number.parseFloat(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+};
+
 const parseBoolFlag = (raw: string | null, fallback: boolean): boolean => {
   if (raw === null) return fallback;
   if (raw === '0' || raw === 'false' || raw === 'off') return false;
@@ -175,7 +204,20 @@ const resolveRuntimeTuning = (search: string): RuntimeTuning => {
   const flashAttn = parseBoolFlag(params.get('fa'), true);
   const warmup = parseBoolFlag(params.get('warmup'), true);
   const promptMode = params.get('prompt') === 'compact' ? 'compact' : 'full';
-  return { nCtx, nBatch, flashAttn, warmup, promptMode };
+  const rawSeed = params.get('seed');
+  const parsedSeed = rawSeed !== null ? Number.parseInt(rawSeed, 10) : Number.NaN;
+
+  const sampling: SamplingConfig = {
+    temperature: parseClampedFloat(params.get('temp'), 0.4, 0, 2.0),
+    topP: parseClampedFloat(params.get('top_p'), 0.9, 0.05, 1.0),
+    topK: parseClampedInt(params.get('top_k'), 40, 0, 200),
+    minP: parseClampedFloat(params.get('min_p'), 0, 0, 1.0),
+    penaltyRepeat: parseClampedFloat(params.get('rep'), 1.08, 1.0, 2.0),
+    penaltyPresent: parseClampedFloat(params.get('pres'), 0, 0, 2.0),
+    maxTokens: parseClampedInt(params.get('max_tokens'), 200, 32, 512),
+    seed: Number.isFinite(parsedSeed) ? parsedSeed : undefined,
+  };
+  return { nCtx, nBatch, flashAttn, warmup, promptMode, sampling };
 };
 
 class WllamaClient {
@@ -183,6 +225,15 @@ class WllamaClient {
   private variant: ModelVariant = 'qwen3_1.7b';
   private threads = 1;
   private systemPrompt: string = EDU_SYSTEM_PROMPT_FULL;
+  private sampling: SamplingConfig = {
+    temperature: 0.4,
+    topP: 0.9,
+    topK: 40,
+    minP: 0,
+    penaltyRepeat: 1.08,
+    penaltyPresent: 0,
+    maxTokens: 200,
+  };
   private loadPromise: Promise<void> | null = null;
   private abortController: AbortController | null = null;
   private warmupPromise: Promise<void> | null = null;
@@ -331,7 +382,8 @@ class WllamaClient {
     this.variant = variant;
     this.threads = threads;
     this.systemPrompt =
-      tuning.promptMode === 'full' ? EDU_SYSTEM_PROMPT_FULL : EDU_SYSTEM_PROMPT_COMPACT;
+      tuning.promptMode === 'compact' ? EDU_SYSTEM_PROMPT_COMPACT : EDU_SYSTEM_PROMPT_FULL;
+    this.sampling = tuning.sampling;
 
     const { dir, filename } = modelPathForVariant(variant);
     const wasmUrl = `${window.location.origin}${import.meta.env.BASE_URL}wasm/wllama.wasm`;
@@ -372,9 +424,11 @@ class WllamaClient {
 
     const loadSec = ((performance.now() - start) / 1000).toFixed(2);
     const totalCores = navigator.hardwareConcurrency || threads;
+    const s = tuning.sampling;
     const loadInfo =
       `[Edu-SLM] engine=wllama model=${filename} threads=${threads}/${totalCores} ` +
       `ctx=${tuning.nCtx} batch=${tuning.nBatch} fa=${tuning.flashAttn} prompt=${tuning.promptMode} ` +
+      `temp=${s.temperature} topP=${s.topP} topK=${s.topK} pres=${s.penaltyPresent} rep=${s.penaltyRepeat} ` +
       `crossOriginIsolated=${window.crossOriginIsolated} loadSec=${loadSec}`;
     document.documentElement.dataset.eduLoad = loadInfo;
     console.info(loadInfo);
@@ -432,16 +486,20 @@ class WllamaClient {
       return trimmed;
     };
 
+    const s = this.sampling;
     try {
       const stream = await this.wllama.createChatCompletion({
         messages: [{ role: 'system', content: this.systemPrompt }, ...history],
         stream: true,
         abortSignal: abortController.signal,
-        max_tokens: 200,
-        temperature: 0.4,
-        top_p: 0.9,
-        top_k: 40,
-        penalty_repeat: 1.08,
+        max_tokens: s.maxTokens,
+        temperature: s.temperature,
+        top_p: s.topP,
+        top_k: s.topK,
+        min_p: s.minP,
+        penalty_repeat: s.penaltyRepeat,
+        penalty_present: s.penaltyPresent,
+        seed: s.seed,
         cache_prompt: true,
         timings_per_token: true,
         chat_template_kwargs: { enable_thinking: false },
