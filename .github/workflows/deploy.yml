@@ -37,14 +37,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p dist/models/edu-slm-qwen3-gguf dist/models/edu-slm-0.5b-gguf
-          if gh release view v3.0-gguf-qwen3-1.7b --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release download v3.0-gguf-qwen3-1.7b --repo "${{ github.repository }}" \
-              --pattern "*.gguf" \
+          mkdir -p dist/models/edu-slm-qwen3-gguf dist/models/lfm2-gguf dist/models/edu-slm-0.5b-gguf
+          if gh release view v4.0-gguf-sft-dpo --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release download v4.0-gguf-sft-dpo --repo "${{ github.repository }}" \
+              --pattern "edu-slm-qwen3-1.7b-sft-dpo-q4_0.gguf" \
               --dir dist/models/edu-slm-qwen3-gguf
-            ls -lh dist/models/edu-slm-qwen3-gguf/
+            gh release download v4.0-gguf-sft-dpo --repo "${{ github.repository }}" \
+              --pattern "edu-slm-lfm2-1.2b-sft-dpo-q4_0.gguf" \
+              --dir dist/models/lfm2-gguf
+            ls -lh dist/models/edu-slm-qwen3-gguf/ dist/models/lfm2-gguf/
           else
-            echo "::warning::Release v3.0-gguf-qwen3-1.7b not found yet."
+            echo "::warning::Release v4.0-gguf-sft-dpo not found yet."
           fi
           if gh release view v2.0-gguf-0.5b --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release download v2.0-gguf-0.5b --repo "${{ github.repository }}" \
