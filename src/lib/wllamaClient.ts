@@ -167,7 +167,9 @@ const resolveThreads = (search: string): number => {
   const requested = Number.parseInt(new URLSearchParams(search).get('threads') ?? '', 10);
   if (Number.isFinite(requested) && requested > 0) return Math.min(requested, 16);
   const hc = navigator.hardwareConcurrency || 4;
-  return hc <= 4 ? hc : Math.min(Math.floor(hc / 2), 8);
+  if (hc <= 2) return 1;
+  if (hc <= 4) return hc - 1;
+  return Math.min(Math.floor(hc / 2), 8);
 };
 
 const parseClampedInt = (raw: string | null, fallback: number, min: number, max: number): number => {
@@ -208,12 +210,12 @@ const resolveRuntimeTuning = (search: string): RuntimeTuning => {
   const parsedSeed = rawSeed !== null ? Number.parseInt(rawSeed, 10) : Number.NaN;
 
   const sampling: SamplingConfig = {
-    temperature: parseClampedFloat(params.get('temp'), 0.4, 0, 2.0),
-    topP: parseClampedFloat(params.get('top_p'), 0.9, 0.05, 1.0),
-    topK: parseClampedInt(params.get('top_k'), 40, 0, 200),
+    temperature: parseClampedFloat(params.get('temp'), 0.45, 0, 2.0),
+    topP: parseClampedFloat(params.get('top_p'), 0.85, 0.05, 1.0),
+    topK: parseClampedInt(params.get('top_k'), 20, 0, 200),
     minP: parseClampedFloat(params.get('min_p'), 0, 0, 1.0),
     penaltyRepeat: parseClampedFloat(params.get('rep'), 1.08, 1.0, 2.0),
-    penaltyPresent: parseClampedFloat(params.get('pres'), 0, 0, 2.0),
+    penaltyPresent: parseClampedFloat(params.get('pres'), 0.5, 0, 2.0),
     maxTokens: parseClampedInt(params.get('max_tokens'), 200, 32, 512),
     seed: Number.isFinite(parsedSeed) ? parsedSeed : undefined,
   };
@@ -226,12 +228,12 @@ class WllamaClient {
   private threads = 1;
   private systemPrompt: string = EDU_SYSTEM_PROMPT_FULL;
   private sampling: SamplingConfig = {
-    temperature: 0.4,
-    topP: 0.9,
-    topK: 40,
+    temperature: 0.45,
+    topP: 0.85,
+    topK: 20,
     minP: 0,
     penaltyRepeat: 1.08,
-    penaltyPresent: 0,
+    penaltyPresent: 0.5,
     maxTokens: 200,
   };
   private loadPromise: Promise<void> | null = null;
@@ -403,8 +405,8 @@ class WllamaClient {
       n_batch: tuning.nBatch,
       n_threads: threads,
       flash_attn: tuning.flashAttn,
-      cache_type_k: 'q8_0',
-      cache_type_v: 'q8_0',
+      cache_type_k: tuning.flashAttn ? 'q8_0' : 'f16',
+      cache_type_v: tuning.flashAttn ? 'q8_0' : 'f16',
       reasoning: false,
       reasoning_format: 'none',
       default_template_kwargs: { enable_thinking: false },
