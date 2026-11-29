@@ -151,10 +151,10 @@ const resolveVariant = (search: string): ModelVariant => {
 
 const modelPathForVariant = (variant: ModelVariant): { dir: string; filename: string } => {
   if (variant === 'lfm2_1.2b') {
-    return { dir: 'models/lfm2-gguf', filename: 'LFM2-1.2B-Q4_0.gguf' };
+    return { dir: 'models/lfm2-gguf', filename: 'edu-slm-lfm2-1.2b-sft-dpo-q4_0.gguf' };
   }
   if (variant === 'qwen3_1.7b') {
-    return { dir: 'models/edu-slm-qwen3-gguf', filename: 'edu-slm-qwen3-1.7b-q4_0.gguf' };
+    return { dir: 'models/edu-slm-qwen3-gguf', filename: 'edu-slm-qwen3-1.7b-sft-dpo-q4_0.gguf' };
   }
   if (variant === '1.5b_q4_0') {
     return { dir: 'models/edu-slm-0.5b-gguf', filename: 'edu-slm-1.5b-q4_0.gguf' };
