@@ -1,4 +1,4 @@
-name: Weight Space Programming (CPU LoRA + Layer SLERP/Spectral + Qual Audit)
+name: Weight Space Programming (Training-Free GGUF->HF Layer SLERP/Spectral + Qual Audit)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ permissions:
 jobs:
   wsp-build-and-audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -24,56 +24,51 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install CPU PyTorch & training libraries
+      - name: Install lightweight CPU dependencies
         run: |
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir transformers datasets peft trl accelerate sentencepiece protobuf gguf
+          pip install --no-cache-dir transformers accelerate sentencepiece protobuf gguf
 
-      - name: Stage 1 - Layer-Targeted CPU LoRA (L11-L20, SFT -> DPO + FP16 Merge)
+      - name: Download trained v4.0 SFT+DPO GGUF (Q4_K_M) from Release
         env:
-          HF_HUB_DISABLE_XET: "1"
-          OMP_NUM_THREADS: "4"
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python3 scripts/08_train_dpo_qlora_qwen3.py \
-            --cpu \
-            --base_model Qwen/Qwen3-1.7B \
-            --stage sft+dpo \
-            --prompt_mode full \
-            --target_layers 11-20 \
-            --lora_r 8 \
-            --lora_alpha 16 \
-            --sft_epochs 2 \
-            --epochs 2 \
-            --batch_size 2 \
-            --grad_accum 4 \
-            --max_length 384 \
-            --output_dir artifacts/wsp_lora_l11_20 \
-            --merged_dir artifacts/wsp_edu_l11_20 \
-            --merge
+          mkdir -p artifacts/v4_src
+          gh release download v4.0-gguf-sft-dpo --repo "${{ github.repository }}" \
+            --pattern "edu-slm-qwen3-1.7b-sft-dpo-q4_k_m.gguf" \
+            --dir artifacts/v4_src
+          ls -lh artifacts/v4_src/
 
-      - name: Stage 2 - Weight Space Programming (layer_dare_slerp & layer_spectral)
+      - name: Run Training-Free Weight Space Programming (3 Recipes)
         env:
           HF_HUB_DISABLE_XET: "1"
         run: |
+          SRC_GGUF="artifacts/v4_src/edu-slm-qwen3-1.7b-sft-dpo-q4_k_m.gguf"
           python3 scripts/11_weight_space_program.py \
             --base_model Qwen/Qwen3-1.7B \
-            --edu_model artifacts/wsp_edu_l11_20 \
+            --edu_gguf "$SRC_GGUF" \
             --recipe layer_dare_slerp \
-            --trim_keep 0.35 \
+            --trim_keep 0.30 \
             --out_dir artifacts/wsp_layer_dare_slerp
           python3 scripts/11_weight_space_program.py \
             --base_model Qwen/Qwen3-1.7B \
-            --edu_model artifacts/wsp_edu_l11_20 \
+            --edu_gguf "$SRC_GGUF" \
             --recipe layer_spectral \
             --out_dir artifacts/wsp_layer_spectral
+          python3 scripts/11_weight_space_program.py \
+            --base_model Qwen/Qwen3-1.7B \
+            --edu_gguf "$SRC_GGUF" \
+            --recipe layer_profile \
+            --trim_keep 0.40 \
+            --out_dir artifacts/wsp_layer_profile
 
-      - name: Stage 3 - Build llama.cpp & Quantize to GGUF Q4_0 + Multi-Turn Qualitative Audit
+      - name: Build llama.cpp & Quantize 3 Recipes to GGUF Q4_0
         run: |
           git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama-cpp-conv
           cmake -B /tmp/llama-cpp-conv/build -S /tmp/llama-cpp-conv -DGGML_CUDA=OFF
           cmake --build /tmp/llama-cpp-conv/build --target llama-quantize llama-completion -j4
           mkdir -p artifacts/wsp_gguf
-          for recipe in layer_dare_slerp layer_spectral; do
+          for recipe in layer_dare_slerp layer_spectral layer_profile; do
             f16="artifacts/wsp_gguf/${recipe}.f16.gguf"
             q40="artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-${recipe}-q4_0.gguf"
             python3 /tmp/llama-cpp-conv/convert_hf_to_gguf.py "artifacts/wsp_${recipe}" --outfile "$f16" --outtype f16
@@ -82,7 +77,7 @@ jobs:
           done
           ls -lh artifacts/wsp_gguf/
 
-      - name: Stage 4 - Run Non-Benchmark Multi-Turn Qualitative Probe (Q4_0 via llama.cpp)
+      - name: Run Non-Benchmark Multi-Turn Qualitative Audit (Q4_0)
         run: |
           python3 - << 'PYEOF'
           import json, re, subprocess
@@ -94,7 +89,7 @@ jobs:
           spec.loader.exec_module(wsp)
 
           bin_path = "/tmp/llama-cpp-conv/build/bin/llama-completion"
-          for recipe in ("layer_dare_slerp", "layer_spectral"):
+          for recipe in ("layer_dare_slerp", "layer_spectral", "layer_profile"):
               gguf = f"artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-{recipe}-q4_0.gguf"
               transcripts = {}
               print(f"\n================ QUAL AUDIT (Q4_0) :: {recipe} ================", flush=True)
@@ -137,8 +132,10 @@ jobs:
           gh release create "$TAG" \
             artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-layer_dare_slerp-q4_0.gguf \
             artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-layer_spectral-q4_0.gguf \
+            artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-layer_profile-q4_0.gguf \
             artifacts/wsp_gguf/wsp_qual_layer_dare_slerp.json \
             artifacts/wsp_gguf/wsp_qual_layer_spectral.json \
+            artifacts/wsp_gguf/wsp_qual_layer_profile.json \
             --prerelease \
-            --title "Edu-SLM v5.0 Weight Space Programming Candidates (L11-L20)" \
-            --notes "Autonomous Weight Space Programming build (L11-L20 middle-core LoRA SFT->DPO + Layer-wise DARE-SLERP & SVD Spectral Denoising) with non-benchmark multi-turn Q4_0 qualitative transcripts."
+            --title "Edu-SLM v5.0 Training-Free Weight Space Programming Candidates" \
+            --notes "Training-free Weight Space Programming combining base Qwen3-1.7B with v4.0 SFT+DPO Q4_K_M across 3 recipes (layer_dare_slerp, layer_spectral, layer_profile) + Q4_0 non-benchmark multi-turn qualitative audit."

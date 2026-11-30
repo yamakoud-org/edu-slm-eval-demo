@@ -336,10 +336,58 @@ def self_test() -> int:
     return 0
 
 
+
+GGUF_TO_HF_SUFFIX = {
+    "attn_q.weight": "self_attn.q_proj.weight",
+    "attn_k.weight": "self_attn.k_proj.weight",
+    "attn_v.weight": "self_attn.v_proj.weight",
+    "attn_output.weight": "self_attn.o_proj.weight",
+    "ffn_gate.weight": "mlp.gate_proj.weight",
+    "ffn_up.weight": "mlp.up_proj.weight",
+    "ffn_down.weight": "mlp.down_proj.weight",
+}
+
+
+def load_edu_sd_from_gguf(gguf_path: Path, base_sd: Dict[str, "torch.Tensor"]) -> Dict[str, "torch.Tensor"]:
+    """Dequantize projection matrices from a GGUF file into HF tensor names (training-free WSP)."""
+    import gguf
+    import numpy as np
+    import torch
+
+    reader = gguf.GGUFReader(str(gguf_path))
+    edu_sd: Dict[str, torch.Tensor] = {}
+    matched = 0
+    for tensor in reader.tensors:
+        name = tensor.name
+        if not name.startswith("blk."):
+            continue
+        parts = name.split(".", 2)
+        if len(parts) != 3:
+            continue
+        layer_idx, suffix = parts[1], parts[2]
+        hf_suffix = GGUF_TO_HF_SUFFIX.get(suffix)
+        if not hf_suffix:
+            continue
+        hf_name = f"model.layers.{layer_idx}.{hf_suffix}"
+        if hf_name not in base_sd:
+            continue
+        target_shape = tuple(base_sd[hf_name].shape)
+        arr = gguf.quants.dequantize(tensor.data, tensor.tensor_type)
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.shape != target_shape and arr.size == int(np.prod(target_shape)):
+            arr = arr.reshape(target_shape)
+        if arr.shape != target_shape:
+            continue
+        edu_sd[hf_name] = torch.from_numpy(arr.copy())
+        matched += 1
+    print(f"[wsp] dequantized {matched} layer projection tensors from {gguf_path.name}", flush=True)
+    return edu_sd
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base_model", default="Qwen/Qwen3-1.7B")
     p.add_argument("--edu_model", default="artifacts/dpo_model_qwen3_final")
+    p.add_argument("--edu_gguf", default="", help="Optional GGUF path to dequantize as edu_model (training-free)")
     p.add_argument("--neg_model", default="", help="Optional anti-style model for task negation")
     p.add_argument("--recipe", choices=("uniform_05", "layer_profile", "layer_dare_slerp", "layer_spectral"), default="layer_dare_slerp")
     p.add_argument("--trim_keep", type=float, default=0.30, help="Fraction of delta weights kept in TIES trim")
@@ -360,10 +408,15 @@ def main() -> int:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    print(f"[load] base={args.base_model} edu={args.edu_model}", flush=True)
+    print(f"[load] base={args.base_model} edu={args.edu_gguf or args.edu_model}", flush=True)
     tok = AutoTokenizer.from_pretrained(args.base_model)
     base_mdl = AutoModelForCausalLM.from_pretrained(args.base_model, dtype=torch.float16, device_map="cpu")
-    edu_mdl = AutoModelForCausalLM.from_pretrained(args.edu_model, dtype=torch.float16, device_map="cpu")
+    if args.edu_gguf:
+        edu_sd = load_edu_sd_from_gguf(Path(args.edu_gguf), base_mdl.state_dict())
+        edu_mdl = None
+    else:
+        edu_mdl = AutoModelForCausalLM.from_pretrained(args.edu_model, dtype=torch.float16, device_map="cpu")
+        edu_sd = edu_mdl.state_dict()
 
     neg_sd = None
     if args.neg_model:
@@ -372,7 +425,7 @@ def main() -> int:
 
     merged_sd = program_weights(
         base_mdl.state_dict(),
-        edu_mdl.state_dict(),
+        edu_sd,
         recipe=args.recipe,
         trim_keep=args.trim_keep,
         dare_drop=args.dare_drop,
@@ -387,7 +440,7 @@ def main() -> int:
     tok.save_pretrained(str(out_dir))
     print(f"[done] saved weight-space programmed model -> {out_dir}", flush=True)
 
-    del base_mdl, edu_mdl, merged_sd
+    del base_mdl, edu_mdl, edu_sd, merged_sd
     if args.run_qual_probe:
         q_out = Path(args.qual_out_json) if args.qual_out_json else out_dir / "qual_probe.json"
         run_qualitative_probe(out_dir, label=args.recipe, out_json=q_out)
