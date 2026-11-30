@@ -175,6 +175,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lora_dropout", type=float, default=0.05)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--merge", action="store_true")
+    parser.add_argument("--cpu", action="store_true", help="Run LoRA SFT/DPO on CPU (bfloat16, no bitsandbytes)")
+    parser.add_argument("--target_layers", default="", help="Optional inclusive layer range e.g. '11-20' to restrict LoRA")
     parser.add_argument("--dry_run", action="store_true")
     return parser.parse_args()
 
@@ -207,7 +209,10 @@ def main() -> int:
         import torch
         from datasets import Dataset
         from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
-        from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        BitsAndBytesConfig = None
+        if not args.cpu:
+            from transformers import BitsAndBytesConfig
         from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
     except ImportError as exc:
         print(
@@ -218,8 +223,9 @@ def main() -> int:
         )
         return 1
 
-    if not torch.cuda.is_available():
-        print("[error] CUDA GPU is required (use --dry_run on CPU).", file=sys.stderr)
+    use_cpu = bool(args.cpu)
+    if not use_cpu and not torch.cuda.is_available():
+        print("[error] CUDA GPU is required (pass --cpu for CPU training or --dry_run).", file=sys.stderr)
         return 1
 
     base_model_path = args.base_model
@@ -233,29 +239,46 @@ def main() -> int:
 
     sft_records, dpo_records = build_records(rows, system_prompt, tokenizer=tokenizer)
 
-    use_bf16 = bool(torch.cuda.is_bf16_supported())
-    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    print(f"[info] GPU={torch.cuda.get_device_name(0)} dtype={'bf16' if use_bf16 else 'fp16'}")
-
-    bnb_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=compute_dtype,
-    )
-    model = AutoModelForCausalLM.from_pretrained(
-        base_model_path,
-        quantization_config=bnb_config,
-        device_map="auto",
-        dtype=compute_dtype,
-    )
-    model.config.use_cache = False
-    model = prepare_model_for_kbit_training(model)
+    if use_cpu:
+        use_bf16 = True
+        compute_dtype = torch.bfloat16
+        print("[info] Running on CPU with dtype=bf16 (no 4-bit quantization)")
+        model = AutoModelForCausalLM.from_pretrained(
+            base_model_path,
+            dtype=compute_dtype,
+            device_map="cpu",
+        )
+        model.config.use_cache = False
+        model.enable_input_require_grads()
+    else:
+        use_bf16 = bool(torch.cuda.is_bf16_supported())
+        compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+        print(f"[info] GPU={torch.cuda.get_device_name(0)} dtype={'bf16' if use_bf16 else 'fp16'}")
+        bnb_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=compute_dtype,
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            base_model_path,
+            quantization_config=bnb_config,
+            device_map="auto",
+            dtype=compute_dtype,
+        )
+        model.config.use_cache = False
+        model = prepare_model_for_kbit_training(model)
 
     # Auto-detect present linear modules so both Qwen3 and LFM2 work seamlessly
     present_modules = [
         m for m in LORA_TARGET_MODULES if any(name.endswith(f".{m}") for name, _ in model.named_modules())
     ]
+    layers_to_transform = None
+    if args.target_layers:
+        lo, hi = (int(x) for x in args.target_layers.split("-", 1))
+        layers_to_transform = list(range(lo, hi + 1))
+        print(f"[info] Restricting LoRA to layers {lo}..{hi} ({len(layers_to_transform)} layers)")
+
     peft_config = LoraConfig(
         r=args.lora_r,
         lora_alpha=args.lora_alpha,
@@ -263,6 +286,7 @@ def main() -> int:
         bias="none",
         task_type="CAUSAL_LM",
         target_modules=present_modules or "all-linear",
+        layers_to_transform=layers_to_transform,
     )
 
     out_dir = Path(args.output_dir)
@@ -293,13 +317,14 @@ def main() -> int:
             "save_strategy": "no",
             "fp16": not use_bf16,
             "bf16": use_bf16,
-            "optim": "paged_adamw_8bit",
+            "optim": "adamw_torch" if use_cpu else "paged_adamw_8bit",
             "gradient_checkpointing": True,
             "gradient_checkpointing_kwargs": {"use_reentrant": False},
             "max_length": args.max_length,
             "dataset_text_field": "text",
             "seed": args.seed,
             "report_to": "none",
+            "use_cpu": use_cpu,
         }))
         sft_trainer = SFTTrainer(
             model=sft_model,
@@ -313,7 +338,7 @@ def main() -> int:
         model = sft_trainer.model
         del sft_trainer
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
 
     if args.stage in ("dpo", "sft+dpo"):
         if not use_bf16:
@@ -339,12 +364,13 @@ def main() -> int:
             "save_strategy": "epoch",
             "fp16": not use_bf16,
             "bf16": use_bf16,
-            "optim": "paged_adamw_8bit",
+            "optim": "adamw_torch" if use_cpu else "paged_adamw_8bit",
             "gradient_checkpointing": True,
             "gradient_checkpointing_kwargs": {"use_reentrant": False},
             "max_length": args.max_length,
             "seed": args.seed,
             "report_to": "none",
+            "use_cpu": use_cpu,
             "remove_unused_columns": False,
         }))
         dpo_trainer = DPOTrainer(
@@ -361,7 +387,7 @@ def main() -> int:
         del dpo_trainer
         del model
         gc.collect()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
 
     print(f"[done] Saved LoRA adapter to {out_dir}")
 
