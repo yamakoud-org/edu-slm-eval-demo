@@ -181,6 +181,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    Path("artifacts/train_error.log").unlink(missing_ok=True)
     pairs_path = Path(args.pairs_json)
     rows = load_contrastive_pairs(pairs_path)
     system_prompt = (
@@ -275,6 +276,11 @@ def main() -> int:
             for param in sft_model.parameters():
                 if param.requires_grad:
                     param.data = param.data.to(torch.float32)
+                elif param.dtype == torch.bfloat16:
+                    param.data = param.data.to(torch.float16)
+            for buf in sft_model.buffers():
+                if buf.dtype == torch.bfloat16:
+                    buf.data = buf.data.to(torch.float16)
         sft_cfg = SFTConfig(**_filter_kwargs(SFTConfig, {
             "output_dir": str(sft_dir),
             "num_train_epochs": args.sft_epochs,
@@ -314,6 +320,11 @@ def main() -> int:
             for param in model.parameters():
                 if param.requires_grad:
                     param.data = param.data.to(torch.float32)
+                elif param.dtype == torch.bfloat16:
+                    param.data = param.data.to(torch.float16)
+            for buf in model.buffers():
+                if buf.dtype == torch.bfloat16:
+                    buf.data = buf.data.to(torch.float16)
         print(f"[stage 2/2] QLoRA DPO ({args.epochs} epochs, lr={args.lr}, beta={args.beta})...")
         dpo_cfg = DPOConfig(**_filter_kwargs(DPOConfig, {
             "output_dir": str(out_dir),
