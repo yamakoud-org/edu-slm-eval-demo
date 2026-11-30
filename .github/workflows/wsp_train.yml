@@ -1,0 +1,144 @@
+name: Weight Space Programming (CPU LoRA + Layer SLERP/Spectral + Qual Audit)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Prerelease tag for candidate GGUFs and qualitative transcripts"
+        required: false
+        default: "v5.0-wsp-candidates"
+
+permissions:
+  contents: write
+
+jobs:
+  wsp-build-and-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU PyTorch & training libraries
+        run: |
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir transformers datasets peft trl accelerate sentencepiece protobuf gguf
+
+      - name: Stage 1 - Layer-Targeted CPU LoRA (L11-L20, SFT -> DPO + FP16 Merge)
+        env:
+          HF_HUB_DISABLE_XET: "1"
+          OMP_NUM_THREADS: "4"
+        run: |
+          python3 scripts/08_train_dpo_qlora_qwen3.py \
+            --cpu \
+            --base_model Qwen/Qwen3-1.7B \
+            --stage sft+dpo \
+            --prompt_mode full \
+            --target_layers 11-20 \
+            --lora_r 8 \
+            --lora_alpha 16 \
+            --sft_epochs 2 \
+            --epochs 2 \
+            --batch_size 2 \
+            --grad_accum 4 \
+            --max_length 384 \
+            --output_dir artifacts/wsp_lora_l11_20 \
+            --merged_dir artifacts/wsp_edu_l11_20 \
+            --merge
+
+      - name: Stage 2 - Weight Space Programming (layer_dare_slerp & layer_spectral)
+        env:
+          HF_HUB_DISABLE_XET: "1"
+        run: |
+          python3 scripts/11_weight_space_program.py \
+            --base_model Qwen/Qwen3-1.7B \
+            --edu_model artifacts/wsp_edu_l11_20 \
+            --recipe layer_dare_slerp \
+            --trim_keep 0.35 \
+            --out_dir artifacts/wsp_layer_dare_slerp
+          python3 scripts/11_weight_space_program.py \
+            --base_model Qwen/Qwen3-1.7B \
+            --edu_model artifacts/wsp_edu_l11_20 \
+            --recipe layer_spectral \
+            --out_dir artifacts/wsp_layer_spectral
+
+      - name: Stage 3 - Build llama.cpp & Quantize to GGUF Q4_0 + Multi-Turn Qualitative Audit
+        run: |
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp.git /tmp/llama-cpp-conv
+          cmake -B /tmp/llama-cpp-conv/build -S /tmp/llama-cpp-conv -DGGML_CUDA=OFF
+          cmake --build /tmp/llama-cpp-conv/build --target llama-quantize llama-completion -j4
+          mkdir -p artifacts/wsp_gguf
+          for recipe in layer_dare_slerp layer_spectral; do
+            f16="artifacts/wsp_gguf/${recipe}.f16.gguf"
+            q40="artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-${recipe}-q4_0.gguf"
+            python3 /tmp/llama-cpp-conv/convert_hf_to_gguf.py "artifacts/wsp_${recipe}" --outfile "$f16" --outtype f16
+            /tmp/llama-cpp-conv/build/bin/llama-quantize "$f16" "$q40" Q4_0
+            rm -f "$f16"
+          done
+          ls -lh artifacts/wsp_gguf/
+
+      - name: Stage 4 - Run Non-Benchmark Multi-Turn Qualitative Probe (Q4_0 via llama.cpp)
+        run: |
+          python3 - << 'PYEOF'
+          import json, re, subprocess
+          from pathlib import Path
+          import importlib.util
+
+          spec = importlib.util.spec_from_file_location("wsp", "scripts/11_weight_space_program.py")
+          wsp = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(wsp)
+
+          bin_path = "/tmp/llama-cpp-conv/build/bin/llama-completion"
+          for recipe in ("layer_dare_slerp", "layer_spectral"):
+              gguf = f"artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-{recipe}-q4_0.gguf"
+              transcripts = {}
+              print(f"\n================ QUAL AUDIT (Q4_0) :: {recipe} ================", flush=True)
+              for sname, turns in wsp.QUAL_SCENARIOS:
+                  history = f"<|im_start|>system\n{wsp.EDU_SYSTEM_PROMPT}<|im_end|>\n"
+                  logs = []
+                  for idx, umsg in enumerate(turns):
+                      prompt = history + f"<|im_start|>user\n{umsg}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                      res = subprocess.run(
+                          [
+                              bin_path, "-m", gguf, "-p", prompt,
+                              "-n", "160", "-t", "4", "-c", "1024",
+                              "--temp", "0.45", "--top-p", "0.85", "--top-k", "20",
+                              "--repeat-penalty", "1.08", "--presence-penalty", "0.5",
+                              "--seed", "77", "--no-display-prompt", "--simple-io",
+                              "-r", "<|im_end|>",
+                          ],
+                          capture_output=True, text=True, timeout=180,
+                      )
+                      reply = res.stdout.strip()
+                      reply = reply.split("<|im_end|>")[0].strip()
+                      reply = re.sub(r"^<think>.*?</think>\s*", "", reply, flags=re.S).strip()
+                      history = prompt + reply + "<|im_end|>\n"
+                      logs.append({"user": umsg, "assistant": reply})
+                      print(f"[{sname} T{idx+1}] U: {umsg}", flush=True)
+                      print(f"[{sname} T{idx+1}] A: {reply}\n", flush=True)
+                  transcripts[sname] = logs
+              Path(f"artifacts/wsp_gguf/wsp_qual_{recipe}.json").write_text(
+                  json.dumps({"recipe": recipe, "transcripts": transcripts}, ensure_ascii=False, indent=2),
+                  encoding="utf-8",
+              )
+          PYEOF
+
+      - name: Publish candidate GGUFs and qualitative transcripts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.release_tag || 'v5.0-wsp-candidates' }}
+        run: |
+          gh release delete "$TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$TAG" \
+            artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-layer_dare_slerp-q4_0.gguf \
+            artifacts/wsp_gguf/edu-slm-qwen3-1.7b-wsp-layer_spectral-q4_0.gguf \
+            artifacts/wsp_gguf/wsp_qual_layer_dare_slerp.json \
+            artifacts/wsp_gguf/wsp_qual_layer_spectral.json \
+            --prerelease \
+            --title "Edu-SLM v5.0 Weight Space Programming Candidates (L11-L20)" \
+            --notes "Autonomous Weight Space Programming build (L11-L20 middle-core LoRA SFT->DPO + Layer-wise DARE-SLERP & SVD Spectral Denoising) with non-benchmark multi-turn Q4_0 qualitative transcripts."
