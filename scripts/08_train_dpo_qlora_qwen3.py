@@ -271,6 +271,10 @@ def main() -> int:
         print(f"[stage 1/2] QLoRA SFT ({args.sft_epochs} epochs, lr={args.sft_lr})...")
         sft_dir = out_dir / "sft_ckpt" if args.stage == "sft+dpo" else out_dir
         sft_model = get_peft_model(model, peft_config)
+        if not use_bf16:
+            for param in sft_model.parameters():
+                if param.requires_grad:
+                    param.data = param.data.to(torch.float32)
         sft_cfg = SFTConfig(**_filter_kwargs(SFTConfig, {
             "output_dir": str(sft_dir),
             "num_train_epochs": args.sft_epochs,
@@ -306,6 +310,10 @@ def main() -> int:
         torch.cuda.empty_cache()
 
     if args.stage in ("dpo", "sft+dpo"):
+        if not use_bf16:
+            for param in model.parameters():
+                if param.requires_grad:
+                    param.data = param.data.to(torch.float32)
         print(f"[stage 2/2] QLoRA DPO ({args.epochs} epochs, lr={args.lr}, beta={args.beta})...")
         dpo_cfg = DPOConfig(**_filter_kwargs(DPOConfig, {
             "output_dir": str(out_dir),
@@ -364,4 +372,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        import traceback
+        Path("artifacts").mkdir(parents=True, exist_ok=True)
+        tb = traceback.format_exc()
+        Path("artifacts/train_error.log").write_text(tb, encoding="utf-8")
+        print(tb, file=sys.stderr, flush=True)
+        sys.exit(1)
